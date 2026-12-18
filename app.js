@@ -40,6 +40,7 @@ function loadHoldingsOverride(){
       if(typeof o.avg==='number'&&o.avg>0) existing.avg=o.avg;
       if(Array.isArray(o.brokers)&&o.brokers.length) existing.brokers=o.brokers;
       if(o.broker) existing.broker=o.broker;
+      if(fxOk(o.avgFx)) existing.avgFx=o.avgFx;
       existing.pl=(existing.price-existing.avg)/existing.avg*100;
     } else if(o.name&&o.ccy){
       // Positie bestaat niet in de code-array: een via de app toegevoegd nieuw aandeel.
@@ -49,6 +50,7 @@ function loadHoldingsOverride(){
         pl:(o.price&&o.avg)?(o.price-o.avg)/o.avg*100:0,
         pe:o.pe||'n.v.t.',fcf:o.fcf||'n.b.',target:o.target||0,upside:o.upside||0,
         rating:o.rating||'\u2014',brokers:Array.isArray(o.brokers)?o.brokers:[],broker:o.broker||''});
+      if(fxOk(o.avgFx)) H[H.length-1].avgFx=o.avgFx;
     }
   });
   // FIX: een volledig verkochte positie staat niet meer in de override, maar wel nog in de
@@ -63,13 +65,56 @@ function saveHoldingsOverride(){
   // de overige velden zorgen dat een volledig nieuw aandeel een herlaad overleeft.
   if(!H.length) return; // nooit een lege positielijst opslaan (en naar de cloud sturen)
   var data=H.map(function(h){
-    return{ticker:h.ticker,shares:h.shares,avg:h.avg,name:h.name,cat:h.cat,ccy:h.ccy,
+    var o={ticker:h.ticker,shares:h.shares,avg:h.avg,name:h.name,cat:h.cat,ccy:h.ccy,
       price:h.price,target:h.target,upside:h.upside,pe:h.pe,fcf:h.fcf,rating:h.rating,
       brokers:h.brokers||[],broker:h.broker||''};
+    if(fxOk(h.avgFx)) o.avgFx=h.avgFx; // aankoop-EUR/USD bewaren (ook in back-up en cloud)
+    return o;
   });
   lsSet('carl-holdings',{version:HOLDINGS_VERSION,savedAt:Date.now(),data:data});
   cloudSyncDebounced();
 }
+
+// ─── EUR-KOSTENBASIS MET AANKOOPWISSELKOERS (avgFx) ───────────────────────────
+// Optioneel veld avgFx op een positie en/of op een broker-regel {n,sh,avg,avgFx}:
+// de gemiddelde EUR/USD-wisselkoers bij aankoop. EUR-kostenbasis van een USD-positie =
+// aantal x gem. aankoop (USD) / avgFx. Zonder avgFx blijft het vroegere gedrag:
+// omrekenen tegen de huidige EUR/USD. Zo blijven bestaande back-ups ongewijzigd werken.
+function fxOk(v){return typeof v==='number'&&isFinite(v)&&v>0;}
+function usdCostToEur(usd,fx){return usd/(fxOk(fx)?fx:EUR_USD);}
+function holdingCostEur(h){
+  if(!h) return 0;
+  if(h.ccy!=='USD') return h.shares*h.avg;
+  // geen aankoop-EUR/USD bekend: exact het vroegere gedrag (gem. aankoop van de positie / huidige EUR/USD)
+  if(!holdingHasBuyFx(h)) return h.shares*h.avg/EUR_USD;
+  if(h.brokers&&h.brokers.length){
+    var used=0,cost=0;
+    h.brokers.forEach(function(b){cost+=usdCostToEur(b.sh*b.avg,fxOk(b.avgFx)?b.avgFx:h.avgFx);used+=b.sh;});
+    var rest=h.shares-used;
+    // niet aan een broker toegewezen aandelen: avgFx van de positie, anders huidige koers
+    if(Math.abs(rest)>0.001) cost+=usdCostToEur(rest*h.avg,h.avgFx);
+    return cost;
+  }
+  return usdCostToEur(h.shares*h.avg,h.avgFx);
+}
+function holdingCostEurLive(h){return h.ccy==='USD'?h.shares*h.avg/EUR_USD:h.shares*h.avg;}
+function holdingHasBuyFx(h){
+  if(!h||h.ccy!=='USD') return false;
+  if(fxOk(h.avgFx)) return true;
+  return !!(h.brokers&&h.brokers.some(function(b){return fxOk(b.avgFx);}));
+}
+// Gewogen aankoopkoers van de positie = USD-kost / EUR-kost (null als geen avgFx bekend)
+function holdingBuyFx(h){
+  if(!holdingHasBuyFx(h)) return null;
+  var e=holdingCostEur(h);
+  return e>0?(h.shares*h.avg)/e:null;
+}
+// Wisselkoerseffect op de kostenbasis: USD-kost tegen huidige EUR/USD min werkelijke EUR-kost.
+// Positief = de dollar is sinds aankoop zwakker, dus de aankoop kostte minder euro.
+function holdingFxEffect(h){return holdingHasBuyFx(h)?holdingCostEurLive(h)-holdingCostEur(h):0;}
+function totalCostEur(){var c=0;H.forEach(function(h){c+=holdingCostEur(h);});return c;}
+function totalFxEffect(){var c=0;H.forEach(function(h){c+=holdingFxEffect(h);});return c;}
+function anyBuyFx(){return H.some(function(h){return holdingHasBuyFx(h);});}
 
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
 function lsGet(k){try{var v=localStorage.getItem(k);return v?JSON.parse(v):null;}catch(e){return null;}}
@@ -834,7 +879,7 @@ function updateKPI(){
     if(h.ccy==='USD'){tU+=h.shares*h.price;cU+=h.shares*h.avg;}
     else{tE+=h.shares*h.price;cE+=h.shares*h.avg;}
   });
-  var tot=tU/EUR_USD+tE,cost=cU/EUR_USD+cE,pnl=tot-cost,pct=pnl/cost*100;
+  var tot=tU/EUR_USD+tE,cost=totalCostEur(),pnl=tot-cost,pct=pnl/cost*100;
   var hv=document.getElementById('heroVal');
   if(hv){hv.textContent='\u20ac'+n2(tot);}
   setText('heroSub','Kostenbasis \u20ac'+n2(cost)+' \u00b7 '+isoDate());
@@ -1059,7 +1104,7 @@ function renderHoldings(){
   sorted.forEach(function(pair,i){
     var h=pair.h, val=pair.val;
     var id='hd-'+i;
-    var plEur=val-(h.ccy==='USD'?h.shares*h.avg/EUR_USD:h.shares*h.avg);
+    var plEur=val-holdingCostEur(h);
     var sym=h.ccy==='EUR'?'\u20ac':'$';
     var pc=fmtPct(h.pl);
     var cls=h.pl>=0?'up':'dn';
@@ -1080,6 +1125,12 @@ function renderHoldings(){
     html+='<div class="ditem"><div class="dl">Waarde</div><div class="dv">\u20ac'+n2(val)+'</div></div>';
     html+='<div class="ditem"><div class="dl">P&amp;L</div><div class="dv '+cls+'">'+fmtEur(plEur)+'</div></div>';
     html+='<div class="ditem"><div class="dl">Gem. aankoop</div><div class="dv">'+sym+h.avg.toFixed(2)+'</div></div>';
+    if(holdingHasBuyFx(h)){
+      var fxE=holdingFxEffect(h),bFx=holdingBuyFx(h);
+      html+='<div class="ditem"><div class="dl">Kostenbasis (EUR bij aankoop)</div><div class="dv">\u20ac'+n2(holdingCostEur(h))+'</div></div>';
+      html+='<div class="ditem"><div class="dl">Aankoop EUR/USD</div><div class="dv">'+(bFx?bFx.toFixed(4):'\u2014')+' <span style="font-size:10px;color:var(--t3)">nu '+EUR_USD.toFixed(4)+'</span></div></div>';
+      html+='<div class="ditem"><div class="dl">Wisselkoerseffect</div><div class="dv '+(fxE>=0?'up':'dn')+'">'+fmtEur(fxE)+'</div></div>';
+    }
     if(h.target&&h.target>0){
       html+='<div class="ditem"><div class="dl">Koersdoel</div><div class="dv">'+sym+h.target.toFixed(2)+'</div></div>';
       var upCls=h.upside>=0?'up':'dn';
@@ -1100,7 +1151,7 @@ function renderHoldings(){
       h.brokers.forEach(function(b){
         var bv=b.sh*h.price/EUR_USD;
         html+='<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--t2);padding:3px 0">';
-        html+='<span>'+b.n+' ('+b.sh+' x $'+b.avg.toFixed(2)+')</span>';
+        html+='<span>'+b.n+' ('+b.sh+' x $'+b.avg.toFixed(2)+(fxOk(b.avgFx)?' @ '+b.avgFx.toFixed(4):'')+')</span>';
         html+='<span>\u20ac'+n2(bv)+'</span></div>';
       });
       html+='</div>';
@@ -1115,13 +1166,14 @@ function renderHoldings(){
     if(h.ccy==='USD'){tU+=h.shares*h.price;cU+=h.shares*h.avg;}
     else{tE+=h.shares*h.price;cE+=h.shares*h.avg;}
   });
-  var tot=tU/EUR_USD+tE,cost=cU/EUR_USD+cE,pnl=tot-cost;
+  var tot=tU/EUR_USD+tE,cost=totalCostEur(),pnl=tot-cost;
   var el=document.getElementById('hTot');
   if(el){
     el.innerHTML='<div class="stitle">Totaal portefeuille</div>'+
       '<div style="display:flex;justify-content:space-between;align-items:center">'+
       '<div><div style="font-size:22px;font-weight:700">\u20ac'+n2(tot)+'</div>'+
-      '<div style="font-size:12px;color:var(--t2)">Kostenbasis \u20ac'+n2(cost)+'</div></div>'+
+      '<div style="font-size:12px;color:var(--t2)">Kostenbasis \u20ac'+n2(cost)+'</div>'+
+      (anyBuyFx()?'<div style="font-size:11px;color:var(--t3)">incl. wisselkoerseffect '+fmtEur(totalFxEffect())+'</div>':'')+'</div>'+
       '<div style="text-align:right">'+
       '<div style="font-size:18px;font-weight:700" class="'+(pnl>=0?'up':'dn')+'">'+fmtEur(pnl)+'</div>'+
       '<div style="font-size:12px;color:var(--t2)">'+fmtPct(pnl/cost*100)+'</div>'+
@@ -1622,7 +1674,7 @@ function renderCharts(){
   if(elP){
     var pItems=H.map(function(h){
       var val=h.ccy==='USD'?h.shares*h.price/EUR_USD:h.shares*h.price;
-      var cost=h.ccy==='USD'?h.shares*h.avg/EUR_USD:h.shares*h.avg;
+      var cost=holdingCostEur(h);
       return{ticker:h.ticker,pnl:val-cost};
     }).sort(function(a,b){return b.pnl-a.pnl;});
     elP.innerHTML=barList(pItems,'pnl',function(v){return fmtEur(v);},'var(--bl)','var(--dn)');
@@ -1636,7 +1688,7 @@ function renderCharts(){
   if(elB){
     var bItems=H.map(function(h){
       var val=h.ccy==='USD'?h.shares*h.price/EUR_USD:h.shares*h.price;
-      var cost=h.ccy==='USD'?h.shares*h.avg/EUR_USD:h.shares*h.avg;
+      var cost=holdingCostEur(h);
       return{ticker:h.ticker,val:val,cost:cost};
     });
     var mxB=0;bItems.forEach(function(it){var m=Math.max(it.val,it.cost);if(m>mxB)mxB=m;});
@@ -1725,7 +1777,13 @@ function importBackup(file){
         idt.forEach(function(o){var l=byT[o.ticker];
           if(!l){ld.push(o);n++;return;}
           if((!l.brokers||!l.brokers.length)&&o.brokers&&o.brokers.length){l.brokers=o.brokers;n++;}
-          if(!l.broker&&o.broker){l.broker=o.broker;n++;}});
+          if(!l.broker&&o.broker){l.broker=o.broker;n++;}
+          // aankoop-EUR/USD (avgFx) uit het importbestand overnemen, zonder aantallen te wijzigen
+          if(fxOk(o.avgFx)&&l.avgFx!==o.avgFx){l.avgFx=o.avgFx;n++;}
+          if(Array.isArray(o.brokers)&&Array.isArray(l.brokers)){
+            o.brokers.forEach(function(ob){if(!fxOk(ob.avgFx))return;
+              l.brokers.forEach(function(lb){if(lb&&lb.n===ob.n&&lb.avgFx!==ob.avgFx){lb.avgFx=ob.avgFx;n++;}});});
+          }});
         lsSet('carl-holdings',{version:Math.max(HOLDINGS_VERSION,(loc&&loc.version)||0),savedAt:Date.now(),data:ld});
         delete data['carl-holdings'];
       }
@@ -2184,7 +2242,7 @@ function exportCSV(){
   var rows=['ticker,name,cat,ccy,shares,avg,price,value_eur,pl_pct,pl_eur,target,upside'];
   H.forEach(function(h){
     var val=h.ccy==='USD'?h.shares*h.price/EUR_USD:h.shares*h.price;
-    var cost=h.ccy==='USD'?h.shares*h.avg/EUR_USD:h.shares*h.avg;
+    var cost=holdingCostEur(h);
     var plEur=val-cost;
     rows.push([h.ticker,h.name,h.cat,h.ccy,h.shares,h.avg,h.price,val.toFixed(2),h.pl.toFixed(2),plEur.toFixed(2),h.target,h.upside].join(','));
   });
@@ -2214,7 +2272,20 @@ function openHoldingsEdit(){
     html+='<input class="minp" id="he-sh-'+i+'" type="number" step="any" value="'+h.shares+'" style="margin-bottom:0"></div>';
     html+='<div><div style="font-size:11px;color:var(--t3);margin-bottom:3px">Gem. aankoop</div>';
     html+='<input class="minp" id="he-avg-'+i+'" type="number" step="any" value="'+h.avg+'" style="margin-bottom:0"></div>';
-    html+='</div></div>';
+    html+='</div>';
+    if(h.ccy==='USD'){
+      // Aankoop-EUR/USD: per broker-regel als de positie over brokers verdeeld is, anders per positie.
+      // Leeg = omrekenen tegen de huidige EUR/USD (vroegere gedrag).
+      var fxLbl='<div style="font-size:11px;color:var(--t3);margin:6px 0 3px">Aankoop EUR/USD ';
+      if(h.brokers&&h.brokers.length){
+        h.brokers.forEach(function(b,j){
+          html+=fxLbl+'('+b.n+')</div><input class="minp" id="he-fx-'+i+'-'+j+'" type="number" step="any" placeholder="leeg = huidige koers" value="'+(fxOk(b.avgFx)?b.avgFx:'')+'" style="margin-bottom:0">';
+        });
+      } else {
+        html+=fxLbl+'</div><input class="minp" id="he-fx-'+i+'" type="number" step="any" placeholder="leeg = huidige koers" value="'+(fxOk(h.avgFx)?h.avgFx:'')+'" style="margin-bottom:0">';
+      }
+    }
+    html+='</div>';
   });
   list.innerHTML=html;
   document.getElementById('holdEditModal').classList.add('open');
@@ -2436,6 +2507,12 @@ function saveHoldingsEdit(){
     var avg=parseFloat(avgEl?avgEl.value:NaN);
     if(!isNaN(sh)&&sh>=0) h.shares=sh;
     if(!isNaN(avg)&&avg>0) h.avg=avg;
+    if(h.ccy==='USD'){
+      var rdFx=function(id){var el=document.getElementById(id);if(!el)return undefined;var v=parseFloat(String(el.value).replace(',','.'));return fxOk(v)?v:null;};
+      if(h.brokers&&h.brokers.length){
+        h.brokers.forEach(function(b,j){var v=rdFx('he-fx-'+i+'-'+j);if(v===undefined)return;if(v===null)delete b.avgFx;else b.avgFx=v;});
+      } else {var v=rdFx('he-fx-'+i);if(v!==undefined){if(v===null)delete h.avgFx;else h.avgFx=v;}}
+    }
     h.pl=(h.price-h.avg)/h.avg*100;
   });
   rebuildUsdSyms(); // voor het geval posities zijn gewijzigd die de op te halen tickers beïnvloeden
@@ -2737,11 +2814,13 @@ function brokerBreakdown(){
   H.forEach(function(h){
     if(!(h.shares>0)) return;
     var fx=h.ccy==='USD'?1/EUR_USD:1, used=0;
+    // kost in EUR: USD tegen de aankoop-EUR/USD (broker-regel, anders positie), anders huidige EUR/USD
+    var cf=function(b){return h.ccy==='USD'?usdCostToEur(1,b?(fxOk(b.avgFx)?b.avgFx:h.avgFx):h.avgFx):1;};
     if(h.brokers&&h.brokers.length){
-      h.brokers.forEach(function(b){add(b.n,b.sh*h.price*fx,b.sh*b.avg*fx);used+=b.sh;});
+      h.brokers.forEach(function(b){add(b.n,b.sh*h.price*fx,b.sh*b.avg*cf(b));used+=b.sh;});
       var rest=h.shares-used;
-      if(Math.abs(rest)>0.001) add('Niet toegewezen',rest*h.price*fx,rest*h.avg*fx);
-    } else add(primaryBroker(h)||'Niet toegewezen',h.shares*h.price*fx,h.shares*h.avg*fx);
+      if(Math.abs(rest)>0.001) add('Niet toegewezen',rest*h.price*fx,rest*h.avg*cf(null));
+    } else add(primaryBroker(h)||'Niet toegewezen',h.shares*h.price*fx,h.shares*h.avg*cf(null));
   });
   return by;
 }
@@ -2755,7 +2834,7 @@ function renderBrokers(){
       '<span style="font-size:11px;color:var(--t2);flex:1">\u20ac'+n2(b.val)+' \u00b7 '+(tot>0?(b.val/tot*100).toFixed(1):'0')+'%</span>'+
       '<span class="pval '+c+'">'+fmtPct(b.cost>0?pl/b.cost*100:0)+'</span><span class="peur '+c+'">'+fmtEur(pl)+'</span></div>';
   });
-  h+='<div style="font-size:10px;color:var(--t3);margin-top:6px">Kostprijs per broker volgens je ingevoerde gemiddelde aankoopprijs.</div>';
+  h+='<div style="font-size:10px;color:var(--t3);margin-top:6px">Kostprijs per broker volgens je ingevoerde gemiddelde aankoopprijs, USD omgerekend tegen de aankoop-EUR/USD indien ingevuld, anders tegen de huidige EUR/USD.</div>';
   el.innerHTML=h;
 }
 
@@ -2768,9 +2847,9 @@ function exportExcel(){
   H.forEach(function(h){
     if(!(h.shares>0)) return;
     var fx=h.ccy==='USD'?1/EUR_USD:1,q=quoteInfo(h);
-    var parts=(h.brokers&&h.brokers.length)?h.brokers.map(function(b){return {n:b.n,sh:b.sh,avg:b.avg};}):[{n:primaryBroker(h),sh:h.shares,avg:h.avg}];
+    var parts=(h.brokers&&h.brokers.length)?h.brokers.map(function(b){return {n:b.n,sh:b.sh,avg:b.avg,avgFx:b.avgFx};}):[{n:primaryBroker(h),sh:h.shares,avg:h.avg,avgFx:h.avgFx}];
     parts.forEach(function(b){
-      var v=b.sh*h.price*fx,c=b.sh*b.avg*fx;
+      var v=b.sh*h.price*fx,c=(h.ccy==='USD')?usdCostToEur(b.sh*b.avg,fxOk(b.avgFx)?b.avgFx:h.avgFx):b.sh*b.avg;
       rows.push([b.n,h.ticker,h.name,h.ccy,num(b.sh,4),num(b.avg,2),num(h.price,2),q.txt,q.stale?'ja':'nee',num(v,2),num(c,2),num(v-c,2)].map(cell).join(';'));
     });
   });
@@ -2907,18 +2986,45 @@ applyTx=function(){
   var sel=document.getElementById('txBroker'),br=sel?sel.value:'',sh=parseFloat(document.getElementById('txShares').value),px=parseFloat(document.getElementById('txPrice').value);
   var type=txType,tk=h?h.ticker:(document.getElementById('txNewTicker').value||'').trim().toUpperCase();
   var nBefore=(lsGet(PK.tx)||[]).length;
+  // aankoop-EUR/USD: toestand vóór de transactie vastleggen
+  var fxBefore=null;
+  if(h&&h.ccy==='USD'&&holdingHasBuyFx(h)){
+    fxBefore={sh:h.shares,usd:h.shares*h.avg,eur:holdingCostEur(h),avgFx:h.avgFx,brokers:{}};
+    (h.brokers||[]).forEach(function(q){fxBefore.brokers[q.n]={sh:q.sh,usd:q.sh*q.avg,fx:fxOk(q.avgFx)?q.avgFx:(fxOk(h.avgFx)?h.avgFx:null)};});
+  }
+  var hadBuyFxBefore=!!(h&&holdingHasBuyFx(h));
   _applyTxOrig();window.__txAvgBefore=null;
+  if((lsGet(PK.tx)||[]).length>nBefore&&sh>0&&px>0){
+    var y=H.filter(function(q){return q.ticker===tk;})[0];
+    if(y&&y.ccy==='USD'){
+      if(type==='new'){y.avgFx=EUR_USD;} // nieuwe USD-positie: aankoop tegen de huidige EUR/USD
+      else if(type==='buy'&&fxBefore){
+        // gewogen: oude EUR-kost + nieuwe aankoop tegen de huidige EUR/USD
+        var eNew=fxBefore.eur+sh*px/EUR_USD;
+        if(eNew>0) y.avgFx=(fxBefore.usd+sh*px)/eNew;
+      }
+    }
+  }
   if((lsGet(PK.tx)||[]).length>nBefore&&br&&sh>0){ // transactie is echt toegevoegd
     var x=H.filter(function(q){return q.ticker===tk;})[0];
     if(x){
       if(type==='new'){x.broker=br;}
       else if(x.brokers&&x.brokers.length){
         var b=x.brokers.filter(function(q){return q.n===br;})[0];
-        if(type==='buy'){if(b){b.avg=(b.sh*b.avg+sh*px)/(b.sh+sh);b.sh=Math.round((b.sh+sh)*1e6)/1e6;}else x.brokers.push({n:br,sh:sh,avg:px});}
+        if(type==='buy'){
+          var ob=fxBefore?fxBefore.brokers[br]:null;
+          if(b){
+            b.avg=(b.sh*b.avg+sh*px)/(b.sh+sh);b.sh=Math.round((b.sh+sh)*1e6)/1e6;
+            if(ob&&fxOk(ob.fx)){var eb=ob.usd/ob.fx+sh*px/EUR_USD;if(eb>0)b.avgFx=(ob.usd+sh*px)/eb;}
+            else if(!ob&&hadBuyFxBefore){b.avgFx=EUR_USD;}
+          } else {var nb={n:br,sh:sh,avg:px};if(hadBuyFxBefore)nb.avgFx=EUR_USD;x.brokers.push(nb);}
+        }
         else if(b){b.sh=Math.max(0,Math.round((b.sh-sh)*1e6)/1e6);if(b.sh<1e-9)x.brokers=x.brokers.filter(function(q){return q!==b;});}
       } else if(type==='buy'&&x.broker&&x.broker!==br){
         // positie stond volledig bij één broker: splits op
-        x.brokers=[{n:x.broker,sh:Math.round((x.shares-sh)*1e6)/1e6,avg:avgBefore||x.avg},{n:br,sh:sh,avg:px}];
+        var bOld={n:x.broker,sh:Math.round((x.shares-sh)*1e6)/1e6,avg:avgBefore||x.avg},bNew={n:br,sh:sh,avg:px};
+        if(fxBefore&&fxOk(fxBefore.avgFx)){bOld.avgFx=fxBefore.avgFx;bNew.avgFx=EUR_USD;}
+        x.brokers=[bOld,bNew];
       }
       saveHoldingsOverride();updateAll();
     }
